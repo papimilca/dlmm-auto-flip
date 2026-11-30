@@ -39,6 +39,7 @@ const config: AppConfig = {
   // validation off (legacy immediate execution) — sweep has its own tests.
   reverseFlip: { enabled: false, strategy: "bidask", hybridBidAskPct: 50 },
   sweepValidation: { confirmations: 1 },
+  tokenNames: {},
 };
 
 // binPct mode: stepBins = floor((1000-800)*20/100) = 40 → deepest = 1000-40*5 = 800
@@ -53,6 +54,10 @@ function walletPosition(): WalletPosition {
     poolAddress: POOL,
     tokenXSymbol: "X",
     tokenYSymbol: "Y",
+    tokenXMint: "So11111111111111111111111111111111111111112",
+    tokenYMint: "Ym1111111111111111111111111111111111111111",
+    tokenXDecimals: 9,
+    tokenYDecimals: 6,
     binStep: 10,
     lowerBinId: 800,
     upperBinId: 1000,
@@ -101,6 +106,7 @@ describe("FlipEngine maxSteps alert (FR-6.2, alert once per episode)", () => {
       notifier,
       executor,
       vi.fn(),
+      vi.fn(), // pendingReAdd handler
     );
     await engine.activate(POSITION);
 
@@ -140,6 +146,7 @@ describe("FlipEngine maxSteps alert (FR-6.2, alert once per episode)", () => {
       notifier,
       vi.fn(),
       vi.fn(),
+      vi.fn(), // pendingReAdd handler
     );
     await engine.activate(POSITION);
 
@@ -201,6 +208,7 @@ describe("FlipEngine sweep validation (FR-10)", () => {
       notifier,
       executor,
       vi.fn(),
+      vi.fn(), // pendingReAdd handler
     );
     return { engine, store };
   }
@@ -284,6 +292,7 @@ describe("FlipEngine reverse flip (FR-9 adaptive loop)", () => {
       notifier,
       executor,
       reverseExecutor,
+      vi.fn(), // pendingReAdd handler
     );
     await engine.activate(POSITION);
 

@@ -1,11 +1,18 @@
 import type { Connection, Keypair } from "@solana/web3.js";
 import type { AppConfig } from "../config/schema.js";
-import type { StateStore } from "../state/persistence.js";
+import type { PendingReAdd, StateStore } from "../state/persistence.js";
 import { CycleStateMachine } from "./cycle.js";
 import { decide, type StrategyParams, type StrategyDecision } from "./decide.js";
 import { updateSweepStreak, type SweepStreak, type TriggerAction } from "./engine.js";
+import { formatAmount } from "../utils/format.js";
 import { loadPool } from "../dlmm/pool.js";
-import { listWalletPositions, type WalletPosition } from "../dlmm/position.js";
+import { toPubkey } from "../utils/solana.js";
+import {
+  baseTokenRemaining,
+  listWalletPositions,
+  quoteTokenRemaining,
+  type WalletPosition,
+} from "../dlmm/position.js";
 import logger, { logAction } from "../logger/index.js";
 import { TelegramNotifier } from "../notify/telegram.js";
 
@@ -23,6 +30,18 @@ export interface LevelExecution {
   activeBinId: number;
   minBinId: number;
   maxBinId: number;
+  /** Pair label, e.g. "TOKEN/SOL" (for notifications). */
+  pairLabel: string;
+  /** Base token symbol + decimals (human-readable amounts in notifications). */
+  baseSymbol: string;
+  baseDecimals: number;
+  /** Quote token symbol + decimals. */
+  quoteSymbol: string;
+  quoteDecimals: number;
+  /** Estimated base (X) amount to withdraw & re-add (raw decimal string). */
+  withdrawAmountX: string;
+  /** Estimated quote (Y) amount for the reverse flip (raw decimal string). */
+  withdrawAmountY: string;
 }
 
 /**
@@ -45,9 +64,28 @@ export interface ReverseExecution {
   /** Quote-side bin range of the position (holds token Y, FR-9.2). */
   minBinId: number;
   maxBinId: number;
+  /** Pair label, e.g. "TOKEN/SOL" (for notifications). */
+  pairLabel: string;
+  /** Quote token symbol + decimals (human-readable amounts in notifications). */
+  quoteSymbol: string;
+  quoteDecimals: number;
+  /** Estimated quote (Y) amount to withdraw & re-add (raw decimal string). */
+  withdrawAmountY: string;
 }
 
 export type ReverseExecutor = (exec: ReverseExecution) => Promise<void>;
+
+/**
+ * Retries a persisted half-flip (withdraw confirmed, re-add pending): only the
+ * re-add is attempted — the withdraw must never be repeated. The live handler
+ * is `retryPendingReAdd`; the dry-run handler clears the record (dry-run never
+ * withdraws, so a record can only predate a dry-run switch — manual review).
+ */
+export type PendingReAddHandler = (
+  poolAddress: string,
+  positionAddress: string,
+  pending: PendingReAdd,
+) => Promise<void>;
 
 interface Monitor {
   poolAddress: string;
@@ -55,6 +93,13 @@ interface Monitor {
   stopped: boolean;
   lowerBinId: number;
   upperBinId: number;
+  /** Human-readable pair label, e.g. "TOKEN/SOL". */
+  pairLabel: string;
+  /** Base/quote token symbols and decimals (human-readable amounts). */
+  baseSymbol: string;
+  quoteSymbol: string;
+  baseDecimals: number;
+  quoteDecimals: number;
   /** maxSteps alert sent once per cycle; reset when a new cycle starts. */
   maxStepsAlerted: boolean;
   /** Sweep validation streak (FR-10.3, in-memory per monitor). */
@@ -81,6 +126,7 @@ export class FlipEngine {
     private readonly notifier: TelegramNotifier,
     private readonly executor: LevelExecutor,
     private readonly reverseExecutor: ReverseExecutor,
+    private readonly pendingReAddHandler: PendingReAddHandler,
   ) {
     this.params = {
       stepPct: config.stepPct,
@@ -92,7 +138,7 @@ export class FlipEngine {
 
   /** Fetch fresh wallet positions (FR-2.1, no cache). */
   listPositions(): Promise<WalletPosition[]> {
-    return listWalletPositions(this.connection, this.wallet.publicKey);
+    return listWalletPositions(this.connection, this.wallet.publicKey, this.config.tokenNames);
   }
 
   isActive(positionAddress: string): boolean {
@@ -133,6 +179,11 @@ export class FlipEngine {
       stopped: false,
       lowerBinId: found.lowerBinId,
       upperBinId: found.upperBinId,
+      pairLabel: `${found.tokenXSymbol}/${found.tokenYSymbol}`,
+      baseSymbol: found.tokenXSymbol,
+      quoteSymbol: found.tokenYSymbol,
+      baseDecimals: found.tokenXDecimals,
+      quoteDecimals: found.tokenYDecimals,
       maxStepsAlerted: false,
       sweepStreak: null,
       sweepPendingLogged: false,
@@ -172,6 +223,7 @@ export class FlipEngine {
   status(): Array<{
     positionAddress: string;
     poolAddress: string;
+    pairLabel: string;
     lastLevel: number;
     executedLevels: readonly number[];
     phase: string;
@@ -180,6 +232,7 @@ export class FlipEngine {
     return [...this.monitors.entries()].map(([address, m]) => ({
       positionAddress: address,
       poolAddress: m.poolAddress,
+      pairLabel: m.pairLabel,
       lastLevel: m.sm.lastLevel,
       executedLevels: m.sm.executedLevels,
       phase: m.sm.currentPhase,
@@ -212,6 +265,30 @@ export class FlipEngine {
     return pool;
   }
 
+  /**
+   * On-chain estimates of the amounts that WILL be withdrawn (and re-added):
+   * base (X) for a level, quote (Y) for a reverse flip. Best-effort — a fetch
+   * failure yields "n/a" (never blocks the trigger).
+   */
+  private async estimateAmounts(
+    poolAddress: string,
+    positionAddress: string,
+    activeBinId: number,
+  ): Promise<{ amountX: string; amountY: string }> {
+    try {
+      const pool = await this.getPool(poolAddress);
+      const position = await pool.getPosition(toPubkey(positionAddress, "position"));
+      const d = position.positionData;
+      return {
+        amountX: baseTokenRemaining(d, activeBinId),
+        amountY: quoteTokenRemaining(d, activeBinId),
+      };
+    } catch (err: unknown) {
+      logger.warn({ err: String(err), positionAddress }, "estimateAmountsFailed");
+      return { amountX: "n/a", amountY: "n/a" };
+    }
+  }
+
   private async monitorLoop(positionAddress: string, monitor: Monitor): Promise<void> {
     while (!monitor.stopped) {
       await sleep(this.config.pollIntervalMs);
@@ -225,6 +302,31 @@ export class FlipEngine {
   }
 
   private async tick(positionAddress: string, monitor: Monitor): Promise<void> {
+    // Retry a half-flip FIRST (withdraw confirmed, re-add pending): the
+    // withdrawn tokens sit idle in the wallet while this record exists, so
+    // completing it takes priority over any new level decision. No phase
+    // transitions here — the phase machine guards the full flip sequence;
+    // this path is exclusive with it because the tick returns below.
+    const pending = monitor.sm.pendingReAdd;
+    if (pending !== null) {
+      logAction("pendingReAddRetry", {
+        positionAddress,
+        level: pending.level,
+        side: pending.side,
+      });
+      try {
+        await this.pendingReAddHandler(monitor.poolAddress, positionAddress, pending);
+        logAction("pendingReAddCompleted", { positionAddress, level: pending.level });
+      } catch (err: unknown) {
+        // Keep the record and stay active — retried on the next tick.
+        logger.error({ err: String(err), positionAddress, level: pending.level }, "pendingReAddFailed");
+        this.notifier.send(
+          `⏳ *Level ${pending.level} re-add still pending (retry scheduled)*\nposition: \`${positionAddress}\`\nside: ${pending.side}\n\`${String(err)}\``,
+        );
+      }
+      return;
+    }
+
     const pool = await this.getPool(monitor.poolAddress);
     const activeBin = await pool.getActiveBin();
     const currentPrice = activeBin.pricePerToken;
@@ -297,6 +399,7 @@ export class FlipEngine {
     if (decision.action === "REVERSE_LEVEL") {
       if (monitor.sm.currentPhase !== "IDLE") return;
       const level = decision.level as number;
+      const est = await this.estimateAmounts(monitor.poolAddress, positionAddress, activeBin.binId);
       const exec: ReverseExecution = {
         positionAddress,
         poolAddress: monitor.poolAddress,
@@ -308,6 +411,10 @@ export class FlipEngine {
         activeBinId: activeBin.binId,
         minBinId: decision.minBinId as number,
         maxBinId: decision.maxBinId as number,
+        pairLabel: monitor.pairLabel,
+        quoteSymbol: monitor.quoteSymbol,
+        quoteDecimals: monitor.quoteDecimals,
+        withdrawAmountY: est.amountY,
       };
       const triggerDesc =
         exec.thresholdBinId !== null
@@ -324,7 +431,7 @@ export class FlipEngine {
         dryRun: this.config.dryRun,
       });
       this.notifier.send(
-        `📈 *Reverse flip level ${level}*\nposition: \`${positionAddress}\`\ntrigger: ${triggerDesc}\nprice: \`${currentPrice}\` (\`${exec.pctOfUpper}%\` of upper bin)`,
+        `📈 *Reverse flip level ${level}* — *${exec.pairLabel}*\nposition: \`${positionAddress}\`\ntrigger: ${triggerDesc}\nprice: \`${currentPrice}\` (\`${exec.pctOfUpper}%\` of upper bin)\nwithdraw & re-add ≈ *${formatAmount(exec.withdrawAmountY, exec.quoteDecimals)} ${exec.quoteSymbol}*`,
       );
 
       monitor.sm.transition("TRIGGERED");
@@ -340,13 +447,16 @@ export class FlipEngine {
           `❌ *Reverse flip level ${level} failed — flip STOPPED (FR-9.6)*\nposition: \`${positionAddress}\`\n\`${String(err)}\``,
         );
         monitor.sm.transition("IDLE"); // release lock; reverse not applied
-        this.deactivate(positionAddress);
+        // Half-flip guard: if the withdraw already succeeded and a re-add is
+        // pending, keep the monitor running to retry the re-add next tick.
+        if (monitor.sm.pendingReAdd === null) this.deactivate(positionAddress);
       }
       return;
     }
 
     // EXECUTE_LEVEL — guarded by the state machine (FR-5.2).
     if (monitor.sm.currentPhase !== "IDLE") return;
+    const est = await this.estimateAmounts(monitor.poolAddress, positionAddress, activeBin.binId);
     const exec: LevelExecution = {
       positionAddress,
       poolAddress: monitor.poolAddress,
@@ -358,6 +468,13 @@ export class FlipEngine {
       activeBinId: activeBin.binId,
       minBinId: decision.minBinId as number,
       maxBinId: decision.maxBinId as number,
+      pairLabel: monitor.pairLabel,
+      baseSymbol: monitor.baseSymbol,
+      baseDecimals: monitor.baseDecimals,
+      quoteSymbol: monitor.quoteSymbol,
+      quoteDecimals: monitor.quoteDecimals,
+      withdrawAmountX: est.amountX,
+      withdrawAmountY: est.amountY,
     };
     const triggerDesc =
       exec.thresholdBinId !== null
@@ -372,9 +489,10 @@ export class FlipEngine {
       currentPrice,
       pctOfUpper: exec.pctOfUpper,
       dryRun: this.config.dryRun,
+      estimatedWithdrawX: exec.withdrawAmountX,
     });
     this.notifier.send(
-      `📉 *Level ${exec.level} reached*\nposition: \`${positionAddress}\`\ntrigger: ${triggerDesc}\nprice: \`${currentPrice}\` (\`${exec.pctOfUpper}%\` of upper bin)`,
+      `📉 *Level ${exec.level} reached* — *${exec.pairLabel}*\nposition: \`${positionAddress}\`\ntrigger: ${triggerDesc}\nprice: \`${currentPrice}\` (\`${exec.pctOfUpper}%\` of upper bin)\nwithdraw & re-add ≈ *${formatAmount(exec.withdrawAmountX, exec.baseDecimals)} ${exec.baseSymbol}*`,
     );
 
     monitor.sm.transition("TRIGGERED");
@@ -394,7 +512,9 @@ export class FlipEngine {
       monitor.sm.transition("IDLE"); // release lock; level not marked executed
       // Total failure stops the cycle for this position (FR-3.6): the level
       // is NOT marked executed, so re-activating will retry the same level.
-      this.deactivate(positionAddress);
+      // Exception: a half-flip (withdraw done, re-add pending) must not
+      // deactivate — the pending re-add is retried on the next tick.
+      if (monitor.sm.pendingReAdd === null) this.deactivate(positionAddress);
     }
   }
 }

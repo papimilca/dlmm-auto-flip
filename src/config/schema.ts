@@ -49,6 +49,11 @@ export const configSchema = z.strictObject({
   reverseFlip: reverseFlipSchema,
   /** Reject momentary sweeps: trigger must hold N consecutive polls (FR-10). */
   sweepValidation: sweepValidationSchema,
+  /**
+   * Optional mint address → display name map (e.g. "So111…1112": "SOL").
+   * Used for Telegram labels; unknown mints fall back to the short prefix.
+   */
+  tokenNames: z.record(z.string(), z.string()).default({}),
 });
 
 export type AppConfig = z.infer<typeof configSchema>;

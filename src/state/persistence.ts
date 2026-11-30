@@ -19,6 +19,31 @@ export interface PositionState {
    * 0 = no reverse executed yet.
    */
   lastReversedLevel: number;
+  /**
+   * Withdraw succeeded but the re-add failed (crash or error): the tokens are
+   * in the wallet and must be re-added on the next tick. Persisted so the
+   * half-flip survives a restart (liquidity-gap prevention).
+   */
+  pendingReAdd?: PendingReAdd | null;
+}
+
+/** Half-flip record: what was withdrawn and must be re-added (raw decimal strings). */
+export interface PendingReAdd {
+  /** "base" (X, level flip) or "quote" (Y, reverse flip). */
+  side: "base" | "quote";
+  /** Level the withdraw belonged to. */
+  level: number;
+  /** Withdrawn amount (raw, decimal string). */
+  amount: string;
+  /** Position bin range the amount came from. */
+  lowerBinId: number;
+  upperBinId: number;
+  /** Price (decimal string) at withdraw time — audit/context only. */
+  priceAtWithdraw: string;
+  /** Reverse-flip strategy in use when the half-flip happened. */
+  reverseStrategy?: string;
+  /** Withdraw tx signatures (audit trail). */
+  withdrawSignatures: string[];
 }
 
 /**
@@ -119,7 +144,23 @@ export class StateStore {
       this.state.positions[positionAddress] = s;
     }
     if (s.lastReversedLevel === undefined) s.lastReversedLevel = 0;
+    if (s.pendingReAdd === undefined) s.pendingReAdd = null;
     return s;
+  }
+
+  /** Record a half-flip (withdraw done, re-add pending) and persist. */
+  setPendingReAdd(positionAddress: string, pending: PendingReAdd): void {
+    this.getPositionState(positionAddress).pendingReAdd = pending;
+    this.persist();
+  }
+
+  /** Clear the half-flip record (re-add done or no longer applicable). */
+  clearPendingReAdd(positionAddress: string): void {
+    const s = this.state.positions[positionAddress];
+    if (s?.pendingReAdd) {
+      s.pendingReAdd = null;
+      this.persist();
+    }
   }
 
   persist(): void {

@@ -3,6 +3,7 @@ import type { Connection, PublicKey } from "@solana/web3.js";
 import type DLMM from "@meteora-ag/dlmm";
 import type { LbPosition, PositionData } from "@meteora-ag/dlmm";
 import { toPubkey } from "../utils/solana.js";
+import { getMintDecimals } from "../utils/decimals.js";
 import { loadDlmmModule } from "./sdk.js";
 
 export interface PositionInfo {
@@ -19,6 +20,12 @@ export interface WalletPosition {
   poolAddress: string;
   tokenXSymbol: string;
   tokenYSymbol: string;
+  /** Mint addresses of X (base) and Y (quote) tokens. */
+  tokenXMint: string;
+  tokenYMint: string;
+  /** Decimals of X (base) and Y (quote) tokens (for human-readable display). */
+  tokenXDecimals: number;
+  tokenYDecimals: number;
   binStep: number;
   lowerBinId: number;
   upperBinId: number;
@@ -42,6 +49,7 @@ function mintLabel(mint: { address: PublicKey }): string {
 export async function listWalletPositions(
   connection: Connection,
   walletPubkey: PublicKey,
+  tokenNames: Record<string, string> = {},
 ): Promise<WalletPosition[]> {
   const pools = await loadDlmmModule().getAllLbPairPositionsByUser(connection, walletPubkey);
   const out: WalletPosition[] = [];
@@ -49,11 +57,20 @@ export async function listWalletPositions(
     for (const p of info.lbPairPositionsData) {
       const d = p.positionData;
       const upperBin = d.positionBinData.find((b) => b.binId === d.upperBinId);
+      const xMint = info.tokenX.mint.address.toString();
+      const yMint = info.tokenY.mint.address.toString();
+      // Decimals fetch is best-effort: display falls back to raw amounts.
+      const xDecimals = await getMintDecimals(connection, xMint).catch(() => 0);
+      const yDecimals = await getMintDecimals(connection, yMint).catch(() => 0);
       out.push({
         positionAddress: p.publicKey.toString(),
         poolAddress,
-        tokenXSymbol: mintLabel(info.tokenX.mint),
-        tokenYSymbol: mintLabel(info.tokenY.mint),
+        tokenXSymbol: tokenNames[xMint] ?? mintLabel(info.tokenX.mint),
+        tokenYSymbol: tokenNames[yMint] ?? mintLabel(info.tokenY.mint),
+        tokenXMint: xMint,
+        tokenYMint: yMint,
+        tokenXDecimals: xDecimals,
+        tokenYDecimals: yDecimals,
         binStep: Number(info.lbPair.binStep),
         lowerBinId: d.lowerBinId,
         upperBinId: d.upperBinId,

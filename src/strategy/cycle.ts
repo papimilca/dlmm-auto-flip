@@ -1,4 +1,4 @@
-import { StateStore, type PositionState } from "../state/persistence.js";
+import { StateStore, type PositionState, type PendingReAdd } from "../state/persistence.js";
 
 export type CyclePhase = "IDLE" | "TRIGGERED" | "WITHDRAWING" | "RE_ADDING" | "DONE";
 
@@ -40,6 +40,11 @@ export class CycleStateMachine {
 
   getUpperBinPrice(): string {
     return this.state.upperBinPrice;
+  }
+
+  /** Persisted half-flip record, or null when no re-add is pending. */
+  get pendingReAdd(): PendingReAdd | null {
+    return this.state.pendingReAdd ?? null;
   }
 
   /** Advance phase; throws on illegal transition (double-execution guard). */

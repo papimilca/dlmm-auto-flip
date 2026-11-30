@@ -7,9 +7,11 @@ import { TelegramNotifier } from "./notify/telegram.js";
 import { TelegramApi } from "./telegram/api.js";
 import { TelegramBot, FLIP_ON_PREFIX, FLIP_OFF_PREFIX, type CommandHandlers } from "./telegram/bot.js";
 import { FlipEngine, type LevelExecution, type ReverseExecution } from "./strategy/monitor.js";
-import { liveExecutor, liveReverseExecutor } from "./tx/live.js";
+import { liveExecutor, liveReverseExecutor, retryPendingReAdd } from "./tx/live.js";
 import type { WalletPosition } from "./dlmm/position.js";
+import type { PendingReAdd } from "./state/persistence.js";
 import type { AppConfig } from "./config/schema.js";
+import { formatAmount } from "./utils/format.js";
 
 const CONFIG_PATH = process.argv[2] ?? "config.json";
 const STATE_PATH = process.env.STATE_PATH ?? "state/state.json";
@@ -21,7 +23,7 @@ function positionMessage(p: WalletPosition, active: boolean): string {
     `position: \`${p.positionAddress}\`\n` +
     `bins: ${p.lowerBinId}–${p.upperBinId} (binStep ${p.binStep})\n` +
     `upperBinPrice: ${p.upperBinPrice ?? "n/a"}\n` +
-    `amounts: X \`${p.totalXAmount}\` · Y \`${p.totalYAmount}\``
+    `amounts: ${p.tokenXSymbol} \`${formatAmount(p.totalXAmount, p.tokenXDecimals)}\` · ${p.tokenYSymbol} \`${formatAmount(p.totalYAmount, p.tokenYDecimals)}\``
   );
 }
 
@@ -68,8 +70,7 @@ function buildHandlers(
         return;
       }
       const lines = entries.map(
-        (s) =>
-          `\`${s.positionAddress}\`\nlevel ${s.lastLevel}/${config.maxSteps} · phase ${s.phase} · upperBinPrice \`${s.upperBinPrice}\` · executed [${s.executedLevels.join(",")}]`,
+        (s) => `\`${s.positionAddress}\` (${s.pairLabel})\nlevel ${s.lastLevel}/${config.maxSteps} · phase ${s.phase} · upperBinPrice \`${s.upperBinPrice}\` · executed [${s.executedLevels.join(",")}]`,
       );
       await api.sendMessage(chatId, `*Flips (${entries.length}) — ${config.dryRun ? "DRY-RUN" : "LIVE"}*\n${lines.join("\n")}`);
     },
@@ -104,11 +105,11 @@ function dryRunExecutor(notifier: TelegramNotifier): (exec: LevelExecution) => P
     logAction("dryRunLevelExecution", {
       positionAddress: exec.positionAddress,
       level: exec.level,
-      wouldWithdraw: "ALL remaining base (X) token",
+      wouldWithdraw: `ALL remaining base (X) token (~${exec.withdrawAmountX})`,
       wouldReAdd: `add to SAME position, base-side bins ${exec.minBinId}–${exec.maxBinId}`,
     });
     notifier.send(
-      `🧪 *DRY-RUN level ${exec.level}*\nposition: \`${exec.positionAddress}\`\nwithdraw: ALL base token → re-add to same position, bins ${exec.minBinId}–${exec.maxBinId}`,
+      `🧪 *DRY-RUN level ${exec.level}* — *${exec.pairLabel}*\nposition: \`${exec.positionAddress}\`\nwithdraw ≈ *${formatAmount(exec.withdrawAmountX, exec.baseDecimals)} ${exec.baseSymbol}* → re-add to same position, bins ${exec.minBinId}–${exec.maxBinId}`,
     );
   };
 }
@@ -121,11 +122,25 @@ function dryRunReverseExecutor(notifier: TelegramNotifier): (exec: ReverseExecut
     logAction("dryRunReverseFlipExecution", {
       positionAddress: exec.positionAddress,
       level: exec.level,
-      wouldWithdraw: "ALL remaining quote (Y) token",
+      wouldWithdraw: `ALL remaining quote (Y) token (~${exec.withdrawAmountY})`,
       wouldReAdd: `add to SAME position, quote-side bins ${exec.minBinId}–${exec.maxBinId}`,
     });
     notifier.send(
-      `🧪 *DRY-RUN reverse flip level ${exec.level}*\nposition: \`${exec.positionAddress}\`\nwithdraw: ALL quote token → re-add to same position, bins ${exec.minBinId}–${exec.maxBinId}`,
+      `🧪 *DRY-RUN reverse flip level ${exec.level}* — *${exec.pairLabel}*\nposition: \`${exec.positionAddress}\`\nwithdraw ≈ *${formatAmount(exec.withdrawAmountY, exec.quoteDecimals)} ${exec.quoteSymbol}* → re-add to same position, bins ${exec.minBinId}–${exec.maxBinId}`,
+    );
+  };
+}
+
+/**
+ * Dry-run pending re-add handler: dry-run never withdraws, so a persisted
+ * half-flip can only predate a dry-run switch — log loudly and keep the
+ * record for manual review (it is never silently re-added).
+ */
+function dryRunPendingReAdd(notifier: TelegramNotifier) {
+  return async (poolAddress: string, positionAddress: string, pending: PendingReAdd) => {
+    logAction("dryRunPendingReAddHeld", { poolAddress, positionAddress, level: pending.level, side: pending.side });
+    notifier.send(
+      `🧪 *DRY-RUN: pending re-add held for manual review*\nposition: \`${positionAddress}\`\nlevel ${pending.level} (${pending.side}) — withdraw predates the dry-run switch`,
     );
   };
 }
@@ -152,14 +167,18 @@ async function main(): Promise<void> {
     persistedActive: store.activePositions.length,
   });
 
+  const liveDeps = { connection, wallet, config, notifier, store };
   const engine = new FlipEngine(
     connection,
     wallet,
     config,
     store,
     notifier,
-    config.dryRun ? dryRunExecutor(notifier) : liveExecutor({ connection, wallet, config, notifier }),
-    config.dryRun ? dryRunReverseExecutor(notifier) : liveReverseExecutor({ connection, wallet, config, notifier }),
+    config.dryRun ? dryRunExecutor(notifier) : liveExecutor(liveDeps),
+    config.dryRun ? dryRunReverseExecutor(notifier) : liveReverseExecutor(liveDeps),
+    config.dryRun
+      ? dryRunPendingReAdd(notifier)
+      : ((poolAddress, positionAddress, pending) => retryPendingReAdd(liveDeps, poolAddress, positionAddress, pending)),
   );
 
   // Restart recovery (FR-8.7): resume persisted active positions.

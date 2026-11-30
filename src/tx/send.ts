@@ -1,4 +1,4 @@
-import type { Connection, Keypair, Transaction } from "@solana/web3.js";
+import type { Blockhash, Connection, Keypair, Transaction } from "@solana/web3.js";
 import logger from "../logger/index.js";
 
 export interface SendOptions {
@@ -21,20 +21,31 @@ export async function signAndSend(
 ): Promise<string[]> {
   const signatures: string[] = [];
   for (const tx of txs) {
-    tx.sign(wallet);
-    signatures.push(await sendWithRetry(connection, tx, opts));
+    signatures.push(await sendWithRetry(connection, wallet, tx, opts));
   }
   return signatures;
 }
 
+/**
+ * Send with retry. Two failure families need different handling:
+ *
+ * - Generic failures (RPC error, timeout): re-send the SAME bytes. The network
+ *   dedups by signature, so this can never double-execute; the tx may still be
+ *   in flight and land.
+ * - "Blockhash not found" (simulation or send): the baked-in blockhash has
+ *   expired, so the tx can NEVER land — re-signing over a fresh blockhash is
+ *   safe (no double-execution risk) and is the only way to make progress.
+ */
 async function sendWithRetry(
   connection: Connection,
+  wallet: Keypair,
   tx: Transaction,
   opts: SendOptions,
 ): Promise<string> {
   const maxAttempts = opts.maxRetries + 1;
   const backoffBaseMs = opts.backoffBaseMs ?? 2_000;
   let lastErr: unknown;
+  tx.sign(wallet); // initial signing; re-signed only on blockhash expiry
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const signature = await connection.sendRawTransaction(tx.serialize());
@@ -46,11 +57,35 @@ async function sendWithRetry(
       return signature;
     } catch (err: unknown) {
       lastErr = err;
-      logger.warn({ err: String(err), attempt, maxAttempts }, "txAttemptFailed");
+      if (isBlockhashExpired(err)) {
+        // Re-sign over a fresh blockhash: the old tx is provably unlandable.
+        const { blockhash } = await connection.getLatestBlockhash("confirmed");
+        reSign(tx, wallet, blockhash);
+        logger.warn({ attempt, maxAttempts }, "txBlockhashExpiredResigned");
+      } else {
+        logger.warn({ err: String(err), attempt, maxAttempts }, "txAttemptFailed");
+      }
       if (attempt < maxAttempts) await sleep(backoffBaseMs * attempt);
     }
   }
   throw new Error(`tx failed after ${maxAttempts} attempt(s): ${String(lastErr)}`);
+}
+
+/** Detect the expired-blockhash family across send and simulation errors. */
+function isBlockhashExpired(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("Blockhash not found") || msg.includes("block hash not found");
+}
+
+/**
+ * Reset the blockhash and re-sign over it: every signature is derived from the
+ * blockhash, so all existing signatures must be cleared before re-signing.
+ * The wallet is the only signer in this bot's txs.
+ */
+function reSign(tx: Transaction, wallet: Keypair, blockhash: Blockhash): void {
+  tx.recentBlockhash = blockhash;
+  tx.signatures.length = 0;
+  tx.sign(wallet);
 }
 
 function sleep(ms: number): Promise<void> {

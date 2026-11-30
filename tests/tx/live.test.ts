@@ -22,7 +22,11 @@ vi.mock("../../src/utils/solana.ts", async (importOriginal) => {
   return { ...actual, getWalletTokenBalance: balanceMock, getWalletBalanceForMint: balanceMock };
 });
 
-import { liveExecutor } from "../../src/tx/live.ts";
+import { liveExecutor, retryPendingReAdd } from "../../src/tx/live.ts";
+import { StateStore, type PendingReAdd } from "../../src/state/persistence.ts";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const POSITION = "6ocDFefJrq5EcfoYtKQEEQPUkgHZa5bRTnbw8uSDuhcK";
 const POOL = "4e9ismoKcsCpFqKmSsVvGdVZLp8cyKzz7wLwr1HqoXFM";
@@ -55,18 +59,22 @@ function deps(pool: DLMM, sendResult: string[] | Error, balance: string = "25") 
   signAndSendMock.mockReset();
   balanceMock.mockReset().mockResolvedValue(new BN(balance));
   if (sendResult instanceof Error) {
-    signAndSendMock.mockRejectedValue(sendResult);
+    signAndSendMock.mockRejectedValueOnce(sendResult);
+    signAndSendMock.mockResolvedValue(["sig-next"]);
   } else {
     signAndSendMock.mockResolvedValue(sendResult);
   }
   const notifier = { send: vi.fn() } as unknown as TelegramNotifier;
+  const dir = mkdtempSync(join(tmpdir(), "ba_flip_live_"));
+  const store = new StateStore(join(dir, "state.json"), { activePositions: [], positions: {} });
   return {
     notifier,
     configDeps: {
       connection: {} as Connection,
       wallet: Keypair.generate(),
-      config: { txMaxRetries: 2, slippageBps: 100 } as unknown as AppConfig,
+      config: { txMaxRetries: 2, slippageBps: 100, tokenNames: {}, reverseFlip: { strategy: "bidask", hybridBidAskPct: 50 } } as unknown as AppConfig,
       notifier,
+      store,
     },
     pool,
   };
@@ -83,6 +91,13 @@ const EXEC: LevelExecution = {
   activeBinId: 105,
   minBinId: 106,
   maxBinId: 120,
+  pairLabel: "TEST/SOL",
+  baseSymbol: "TEST",
+  baseDecimals: 6,
+  quoteSymbol: "SOL",
+  quoteDecimals: 9,
+  withdrawAmountX: "25",
+  withdrawAmountY: "0",
 };
 
 describe("liveExecutor (T-4.1/T-4.2 integration)", () => {
@@ -187,5 +202,59 @@ describe("liveExecutor (T-4.1/T-4.2 integration)", () => {
     loadPoolMock.mockResolvedValue(pool);
 
     await expect(liveExecutor(configDeps)(EXEC)).rejects.toThrow("send failed");
+  });
+
+  it("persists pendingReAdd after withdraw success + re-add failure (half-flip)", async () => {
+    const pool = fakePool(105, "25");
+    // First signAndSend (withdraw) succeeds, second (re-add) fails.
+    const { configDeps } = deps(pool, ["sig-a"]);
+    signAndSendMock.mockReset();
+    signAndSendMock.mockResolvedValueOnce(["sig-a"]);
+    signAndSendMock.mockRejectedValueOnce(new Error("Blockhash not found"));
+    loadPoolMock.mockResolvedValue(pool);
+
+    await expect(liveExecutor(configDeps)(EXEC)).rejects.toThrow("Blockhash not found");
+
+    const pending = configDeps.store.getPositionState(POSITION).pendingReAdd;
+    expect(pending).not.toBeNull();
+    expect(pending?.side).toBe("base");
+    expect(pending?.level).toBe(1);
+    expect(pending?.amount).toBe("25");
+    expect(pending?.lowerBinId).toBe(100);
+    expect(pending?.upperBinId).toBe(120);
+    expect(pending?.withdrawSignatures).toEqual(["sig-a"]);
+  });
+
+  it("clears pendingReAdd after the full flip succeeds", async () => {
+    const pool = fakePool(105, "25");
+    const { configDeps } = deps(pool, ["sig-a", "sig-b"]);
+    loadPoolMock.mockResolvedValue(pool);
+
+    await liveExecutor(configDeps)(EXEC);
+
+    expect(configDeps.store.getPositionState(POSITION).pendingReAdd).toBeNull();
+  });
+
+  it("retryPendingReAdd re-adds only (no withdraw) and clears the record", async () => {
+    const pool = fakePool(105, "25");
+    const { configDeps } = deps(pool, ["sig-retry"]);
+    const pending: PendingReAdd = {
+      side: "base",
+      level: 1,
+      amount: "25",
+      lowerBinId: 100,
+      upperBinId: 120,
+      priceAtWithdraw: "79.5",
+      withdrawSignatures: ["sig-a"],
+    };
+    loadPoolMock.mockResolvedValue(pool);
+
+    await retryPendingReAdd(configDeps, POOL, POSITION, pending);
+
+    expect(pool.removeLiquidity).not.toHaveBeenCalled();
+    expect(pool.addLiquidityByStrategy).toHaveBeenCalledWith(
+      expect.objectContaining({ totalXAmount: new BN(25) }),
+    );
+    expect(configDeps.store.getPositionState(POSITION).pendingReAdd).toBeNull();
   });
 });
