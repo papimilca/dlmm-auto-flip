@@ -4,6 +4,7 @@ import type DLMM from "@meteora-ag/dlmm";
 import type { LbPosition, PositionData } from "@meteora-ag/dlmm";
 import { toPubkey } from "../utils/solana.js";
 import { getMintDecimals } from "../utils/decimals.js";
+import { fetchTokenSymbol } from "./tokenMeta.js";
 import { loadDlmmModule } from "./sdk.js";
 
 export interface PositionInfo {
@@ -65,8 +66,10 @@ export async function listWalletPositions(
       out.push({
         positionAddress: p.publicKey.toString(),
         poolAddress,
-        tokenXSymbol: tokenNames[xMint] ?? mintLabel(info.tokenX.mint),
-        tokenYSymbol: tokenNames[yMint] ?? mintLabel(info.tokenY.mint),
+        tokenXSymbol:
+          tokenNames[xMint] ?? (await fetchTokenSymbol(xMint)) ?? mintLabel(info.tokenX.mint),
+        tokenYSymbol:
+          tokenNames[yMint] ?? (await fetchTokenSymbol(yMint)) ?? mintLabel(info.tokenY.mint),
         tokenXMint: xMint,
         tokenYMint: yMint,
         tokenXDecimals: xDecimals,
